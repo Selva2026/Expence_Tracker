@@ -1,5 +1,10 @@
+const crypto = require('crypto');
 const User = require('../models/User');
 const { buildLoginGreeting } = require('../utils/greeting');
+const { sendResetOtpEmail } = require('../utils/mailer');
+
+const hashOtp = (otp) =>
+  crypto.createHash('sha256').update(String(otp).trim()).digest('hex');
 
 /**
  * GET /api/user/profile
@@ -77,16 +82,63 @@ const updateProfile = async (req, res, next) => {
 };
 
 /**
+ * POST /api/user/send-change-password-otp
+ * Sends a 6-digit OTP to the logged-in user's email before changing password.
+ */
+const sendChangePasswordOtp = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    user.resetPasswordToken = hashOtp(otp);
+    user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000);
+    await user.save({ validateBeforeSave: false });
+
+    try {
+      await sendResetOtpEmail({
+        to: user.email,
+        name: user.name,
+        otp,
+        purpose: 'Change Password',
+      });
+    } catch (mailError) {
+      user.resetPasswordToken = undefined;
+      user.resetPasswordExpires = undefined;
+      await user.save({ validateBeforeSave: false });
+
+      return res.status(500).json({
+        success: false,
+        message: `Failed to send OTP email: ${mailError.message}`,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `A 6-digit OTP has been sent to ${user.email}.`,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+/**
  * PUT /api/user/change-password
+ * Verifies 6-digit OTP + currentPassword and updates password.
  */
 const changePassword = async (req, res, next) => {
   try {
-    const { currentPassword, newPassword } = req.body;
+    const { otp, currentPassword, newPassword } = req.body;
 
-    if (!currentPassword || !newPassword) {
+    if (!otp || !currentPassword || !newPassword) {
       return res.status(400).json({
         success: false,
-        message: 'Current password and new password are required.',
+        message: 'OTP, current password, and new password are required.',
       });
     }
 
@@ -97,7 +149,28 @@ const changePassword = async (req, res, next) => {
       });
     }
 
-    const user = await User.findById(req.user._id).select('+password');
+    const user = await User.findById(req.user._id).select(
+      '+password +resetPasswordToken +resetPasswordExpires'
+    );
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    if (
+      !user.resetPasswordToken ||
+      !user.resetPasswordExpires ||
+      user.resetPasswordExpires <= new Date() ||
+      user.resetPasswordToken !== hashOtp(otp)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired OTP code.',
+      });
+    }
+
     const isMatch = await user.comparePassword(currentPassword);
     if (!isMatch) {
       return res.status(400).json({
@@ -107,6 +180,8 @@ const changePassword = async (req, res, next) => {
     }
 
     user.password = newPassword;
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpires = undefined;
     await user.save();
 
     return res.status(200).json({
@@ -121,5 +196,6 @@ const changePassword = async (req, res, next) => {
 module.exports = {
   getProfile,
   updateProfile,
+  sendChangePasswordOtp,
   changePassword,
 };
